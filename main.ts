@@ -1,4 +1,4 @@
-// Entrypoint for agent-fun/bars-replay/v1 cbBTC/USDC 1-minute scalp bot
+// Thin deterministic adapter for agent-fun/bars-replay/v1
 import {
   runBars,
   type BarsState,
@@ -7,107 +7,141 @@ import {
   type OrderInput,
   type SellInput,
 } from './vendor/makefun-bars.ts';
-import { ScalpEngine, type BarSample, type FillNotice } from './strategy.ts';
+import {
+  createStrategy,
+  type Bar,
+  type Env,
+  type FillEvt,
+  type Strategy,
+} from './strategy.ts';
 
-const HISTORY_LIMIT = 500;
-const barWindow: BarSample[] = [];
-const engine = new ScalpEngine();
-let clientOrderCounter = 0;
-
-function makeClientOrderId(): string {
-  clientOrderCounter += 1;
-  return `scalp-${clientOrderCounter}`;
+function intervalToMs(interval: string): number {
+  if (interval === '1m') return 60_000;
+  if (interval === '1h') return 3_600_000;
+  if (interval === '1d') return 86_400_000;
+  return 60_000;
 }
+
+function buildEnv(state: BarsState): Env {
+  const sym = state.hello.symbols[0];
+  return {
+    symbol: sym ? sym.symbol : '',
+    priceScale: sym ? sym.price_scale : 5,
+    qtyScale: sym ? sym.qty_scale : 8,
+    quoteScale: state.hello.capital.quote_scale,
+    feeBps: BigInt(state.hello.fees.fee_bps),
+    slipBps: BigInt(state.hello.fees.slippage_bps),
+    minNotional: BigInt(state.hello.fees.min_notional_quote_units),
+    maxWeightBps: BigInt(state.hello.caps.max_weight_bps),
+    maxOrders: state.hello.caps.max_orders_per_bar,
+    warmupBars: state.warmupBars,
+    barMs: intervalToMs(state.hello.bar_interval),
+    capital: BigInt(state.hello.capital.quote_units),
+    seed: BigInt(state.hello.seed),
+  };
+}
+
+let strategy: Strategy | null = null;
+let env: Env | null = null;
 
 await runBars({
   onHello(state: BarsState) {
+    env = buildEnv(state);
+    strategy = createStrategy(env);
     console.error(
-      `[btc-scalper] init protocol=${state.hello.protocol} capital=${state.hello.capital.quote_units}`
+      `[btc-scalper-v2] init symbol=${env.symbol} capital=${env.capital} minNotional=${env.minNotional} warmup=${env.warmupBars}`
     );
   },
 
   onBatch(state: BarsState, batch: Batch): OrderInput[] {
-    const symbol = state.hello.symbols[0]?.symbol ?? '';
-    const posBefore = symbol ? state.positions.get(symbol) : undefined;
-    const remQty = posBefore ? posBefore.qty : 0n;
-
-    if (batch.fills.length > 0) {
-      const notices: FillNotice[] = batch.fills.map((f) => ({
-        side: f.side,
-        status: f.status,
-        price: f.price ? BigInt(f.price) : 0n,
-        notional: f.notional_quote_units ? BigInt(f.notional_quote_units) : 0n,
-      }));
-      engine.applyFills(notices, remQty);
-    }
-
-    for (const bar of batch.bars) {
-      if (bar.symbol !== symbol) continue;
-      const hops = state.depthAt(symbol);
-      let closeDepth = 0n;
-      if (hops && hops.length > 0) {
-        closeDepth = hops.reduce((minD, d) => (d < minD ? d : minD), hops[0]);
-      }
-      barWindow.push({
-        t: bar.t,
-        open: BigInt(bar.o),
-        high: BigInt(bar.h),
-        low: BigInt(bar.l),
-        close: BigInt(bar.c),
-        closeDepth,
-      });
-      if (barWindow.length > HISTORY_LIMIT) {
-        barWindow.shift();
-      }
-    }
-
-    if (state.warmingUp || !symbol) {
+    if (!env || !strategy || !env.symbol) {
       return [];
     }
 
-    const pos = state.positions.get(symbol);
-    const hasPosition = pos !== undefined && pos.qty > 0n;
-    const positionValue = hasPosition ? state.value(symbol, pos.qty) : 0n;
-    const positionCost = hasPosition ? pos.cost : 0n;
-    const minNotional = BigInt(state.hello.fees.min_notional_quote_units);
+    const rawBar = batch.bars.find((b) => b.symbol === env!.symbol);
+    const bar: Bar | null = rawBar
+      ? {
+          t: rawBar.t,
+          o: BigInt(rawBar.o),
+          h: BigInt(rawBar.h),
+          l: BigInt(rawBar.l),
+          c: BigInt(rawBar.c),
+          v: rawBar.v !== null ? BigInt(rawBar.v) : null,
+          oDepth: rawBar.o_depth.map((d) => BigInt(d)),
+          cDepth: rawBar.c_depth.map((d) => BigInt(d)),
+        }
+      : null;
 
-    const signal = engine.evaluate(barWindow, {
-      hasPosition,
-      positionValue,
-      positionCost,
-      cash: state.cash,
-      minNotional,
-    });
+    const fills: FillEvt[] = [];
+    for (let i = 0; i < batch.fills.length; i++) {
+      const f = batch.fills[i];
+      if (f.symbol !== env.symbol) continue;
+      fills.push({
+        clientId: f.client_id,
+        side: f.side,
+        status: f.status,
+        reason: f.reason,
+        decidedBar: f.decided_bar,
+        fillBar: f.fill_bar,
+        price: BigInt(f.price),
+        qty: BigInt(f.qty),
+        notional: BigInt(f.notional_quote_units),
+        fee: BigInt(f.fee_quote_units),
+      });
+    }
+
+    const pos = state.positions.get(env.symbol);
+    const qty = pos ? pos.qty : 0n;
+    const cost = pos ? pos.cost : 0n;
+    const heldValue = qty > 0n ? state.value(env.symbol, qty) : 0n;
+    const weightRoom = state.weightRoom(env.symbol);
+
+    let intents;
+    try {
+      intents = strategy.onTick({
+        seq: batch.seq,
+        t: batch.t,
+        scoredIdx: batch.seq - env.warmupBars,
+        warmingUp: state.warmingUp,
+        bar,
+        fills,
+        cash: state.cash,
+        equity: state.equity,
+        qty,
+        cost,
+        heldValue,
+        weightRoom,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      console.error(`[btc-scalper-v2] strategy error at seq=${batch.seq}: ${msg}`);
+      return [];
+    }
 
     const orders: OrderInput[] = [];
-    if (signal.kind === 'sell' && hasPosition && pos) {
-      let qtyToSell = pos.qty;
-      if (!signal.sellAll && signal.targetQuoteUnits && positionValue > 0n) {
-        const slicedQty = (pos.qty * signal.targetQuoteUnits) / positionValue;
-        if (slicedQty > 0n && slicedQty < pos.qty) {
-          qtyToSell = slicedQty;
-        }
-      }
-      const sellOrder: SellInput = {
-        client_id: makeClientOrderId(),
-        side: 'sell',
-        symbol,
-        qty: qtyToSell,
-        max_slippage_bps: signal.maxSlippageBps,
-      };
-      orders.push(sellOrder);
-    } else if (signal.kind === 'buy') {
-      const room = state.weightRoom(symbol);
-      const spend = signal.quoteUnits < room ? signal.quoteUnits : room;
-      if (spend >= minNotional && state.cash >= spend) {
-        const buyOrder: BuyInput = {
-          client_id: makeClientOrderId(),
+    const cap = Math.min(intents.length, env.maxOrders);
+    for (let i = 0; i < cap; i++) {
+      const intent = intents[i];
+      const client_id = `cq7-${batch.seq}-${i}`;
+      const max_slippage_bps = Math.max(0, Math.min(10_000, Math.trunc(intent.maxSlipBps)));
+      if (intent.side === 'buy' && intent.notional !== undefined && intent.notional > 0n) {
+        const buy: BuyInput = {
+          client_id,
           side: 'buy',
-          symbol,
-          notional_quote_units: spend,
-          max_slippage_bps: signal.maxSlippageBps,
+          symbol: env.symbol,
+          notional_quote_units: intent.notional,
+          max_slippage_bps,
         };
-        orders.push(buyOrder);
+        orders.push(buy);
+      } else if (intent.side === 'sell' && intent.qty !== undefined && intent.qty > 0n) {
+        const sell: SellInput = {
+          client_id,
+          side: 'sell',
+          symbol: env.symbol,
+          qty: intent.qty,
+          max_slippage_bps,
+        };
+        orders.push(sell);
       }
     }
 
@@ -115,8 +149,6 @@ await runBars({
   },
 
   onDone(state: BarsState) {
-    console.error(
-      `[btc-scalper] done cash=${state.cash} filled=${engine.getFilledCount()}`
-    );
+    console.error(`[btc-scalper-v2] done cash=${state.cash} equity=${state.equity}`);
   },
 });
