@@ -1,0 +1,9 @@
+{
+  "name": "btc-scalper-bot",
+  "version": "1.0.0",
+  "type": "module",
+  "description": "Adaptive Liquidity Dislocation & Volatility Scalper for cbBTC/USDC",
+  "scripts": {
+    "start": "node --experimental-strip-types main.ts"
+  }
+}
